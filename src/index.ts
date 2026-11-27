@@ -154,11 +154,15 @@ class GodotServer {
     // Error handling
     this.server.onerror = (error) => console.error('[MCP Error]', error);
 
-    // Cleanup on exit
-    process.on('SIGINT', async () => {
+    // Cleanup on exit or stdio EOF
+    const shutdown = async () => {
       await this.cleanup();
       process.exit(0);
-    });
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    process.stdin.on('end', shutdown);
+    process.stdin.on('close', shutdown);
   }
 
   /**
@@ -389,13 +393,33 @@ class GodotServer {
   }
 
   /**
+   * Terminate a spawned Godot process and its process group (important for wrapper scripts like Flatpak).
+   */
+  private terminateProcess(proc: any): void {
+    if (!proc) return;
+    if (process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+      try {
+        process.kill(-proc.pid, 'SIGTERM');
+        return;
+      } catch {
+        // Fall through to direct child kill if process group already exited
+      }
+    }
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // Ignore already-exited process
+    }
+  }
+
+  /**
    * Clean up resources when shutting down
    */
   private async cleanup() {
     this.logDebug('Cleaning up resources');
     if (this.activeProcess) {
       this.logDebug('Killing active Godot process');
-      this.activeProcess.process.kill();
+      this.terminateProcess(this.activeProcess.process);
       this.activeProcess = null;
     }
     await this.server.close();
@@ -694,6 +718,14 @@ class GodotServer {
               scene: {
                 type: 'string',
                 description: 'Optional: Specific scene to run',
+              },
+              headless: {
+                type: 'boolean',
+                description: 'Optional: Run Godot in --headless debug mode without opening a GUI window',
+              },
+              quitAfterFrames: {
+                type: 'number',
+                description: 'Optional: Pass --quit-after <frames> and return captured {exitCode, output, errors} upon completion',
               },
             },
             required: ['projectPath'],
@@ -1084,21 +1116,33 @@ class GodotServer {
       // Kill any existing process
       if (this.activeProcess) {
         this.logDebug('Killing existing Godot process before starting a new one');
-        this.activeProcess.process.kill();
+        this.terminateProcess(this.activeProcess.process);
       }
 
-      const cmdArgs = ['-d', '--path', args.projectPath];
+      const quitFrames = typeof args.quitAfterFrames === 'number' && args.quitAfterFrames > 0
+        ? Math.floor(args.quitAfterFrames)
+        : 0;
+      const cmdArgs = [
+        ...(args.headless ? ['--headless'] : []),
+        ...(quitFrames > 0 ? ['--quit-after', String(quitFrames)] : []),
+        '-d',
+        '--path',
+        args.projectPath,
+      ];
       if (args.scene && this.validatePath(args.scene)) {
         this.logDebug(`Adding scene parameter: ${args.scene}`);
         cmdArgs.push(args.scene);
       }
 
       this.logDebug(`Running Godot project: ${args.projectPath}`);
-      const process = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
+      const childProc = spawn(this.godotPath!, cmdArgs, {
+        stdio: 'pipe',
+        detached: process.platform !== 'win32',
+      });
       const output: string[] = [];
       const errors: string[] = [];
 
-      process.stdout?.on('data', (data: Buffer) => {
+      childProc.stdout?.on('data', (data: Buffer) => {
         const lines = data.toString().split('\n');
         output.push(...lines);
         lines.forEach((line: string) => {
@@ -1106,7 +1150,7 @@ class GodotServer {
         });
       });
 
-      process.stderr?.on('data', (data: Buffer) => {
+      childProc.stderr?.on('data', (data: Buffer) => {
         const lines = data.toString().split('\n');
         errors.push(...lines);
         lines.forEach((line: string) => {
@@ -1114,21 +1158,47 @@ class GodotServer {
         });
       });
 
-      process.on('exit', (code: number | null) => {
+      if (quitFrames > 0) {
+        const exitCode = await new Promise<number | null>((resolve) => {
+          const timer = setTimeout(() => {
+            this.terminateProcess(childProc);
+            resolve(-1);
+          }, 15000);
+          childProc.on('exit', (code: number | null) => {
+            clearTimeout(timer);
+            resolve(code);
+          });
+          childProc.on('error', () => {
+            clearTimeout(timer);
+            resolve(-1);
+          });
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ status: 'completed', exitCode, output, errors }),
+            },
+          ],
+        };
+      }
+
+      childProc.on('exit', (code: number | null) => {
         this.logDebug(`Godot process exited with code ${code}`);
-        if (this.activeProcess && this.activeProcess.process === process) {
+        if (this.activeProcess && this.activeProcess.process === childProc) {
           this.activeProcess = null;
         }
       });
 
-      process.on('error', (err: Error) => {
+      childProc.on('error', (err: Error) => {
         console.error('Failed to start Godot process:', err);
-        if (this.activeProcess && this.activeProcess.process === process) {
+        if (this.activeProcess && this.activeProcess.process === childProc) {
           this.activeProcess = null;
         }
       });
 
-      this.activeProcess = { process, output, errors };
+      this.activeProcess = { process: childProc, output, errors };
 
       return {
         content: [
@@ -1197,7 +1267,7 @@ class GodotServer {
     }
 
     this.logDebug('Stopping active Godot process');
-    this.activeProcess.process.kill();
+    this.terminateProcess(this.activeProcess.process);
     const output = this.activeProcess.output;
     const errors = this.activeProcess.errors;
     this.activeProcess = null;
